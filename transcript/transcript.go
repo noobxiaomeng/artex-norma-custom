@@ -24,7 +24,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -112,6 +112,7 @@ func (s *Store) Load(path string) ([]Record, error) {
 	var recs []Record
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024) // tolerate large tool results
+	badLines := 0
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {
@@ -119,9 +120,16 @@ func (s *Store) Load(path string) ([]Record, error) {
 		}
 		var r Record
 		if err := json.Unmarshal(line, &r); err != nil {
-			return nil, fmt.Errorf("transcript: corrupt line: %w", err)
+			// 坏行（进程被强杀留下的半行/磁盘异常）只丢该行，不整体报错——
+			// 整体报错会让该会话永久无法 resume，且每次重跑还往坏文件继续
+			// 追加。丢一条记录的代价远小于会话卡死；计数留痕便于发现。
+			badLines++
+			continue
 		}
 		recs = append(recs, r)
+	}
+	if badLines > 0 {
+		log.Printf("[transcript] skipped %d corrupt line(s) in %s", badLines, path)
 	}
 	return recs, sc.Err()
 }

@@ -2,6 +2,9 @@ package harness
 
 import (
 	"sync"
+	"runtime/debug"
+	"log"
+	"fmt"
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/tool"
@@ -96,6 +99,19 @@ func (e *streamExec) processQueue() {
 func (e *streamExec) run(t *tracked) {
 	e.l.sem <- struct{}{} // bound concurrent tool execution
 	defer func() { <-e.l.sem }()
+	// 工具执行 panic 不得拖垮整个进程，也不得让该工具永远停在 executing 卡死
+	// FIFO 队列（drain 会停在这里直到超时）：recover 后转成错误结果按完成收尾，
+	// 会话得以继续。日志带栈定位肇事工具。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[harness] tool %s panic: %v\n%s", t.block.Name, r, debug.Stack())
+			e.mu.Lock()
+			t.result = llm.ToolResultText(t.block.ID, fmt.Sprintf("tool panicked (recovered): %v", r), true)
+			t.status = stCompleted
+			e.mu.Unlock()
+			e.ping()
+		}
+	}()
 	res, extra := e.l.execOne(t.block, func(p tool.ProgressInfo) {
 		e.mu.Lock()
 		t.prog = append(t.prog, p.Message)
