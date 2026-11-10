@@ -43,6 +43,8 @@ type Skill struct {
 	// when the skill is invoked, so a skill that depends on a specific CLI tells the
 	// agent which commands it expects instead of silently losing the declaration.
 	AllowedTools []string
+	// Triggers（frontmatter `triggers:`）：宿主侧意图关键词点名的声明式触发词。
+	Triggers []string
 	// Dir is the directory that contains this skill's SKILL.md file.
 	// Empty for skills loaded from sources other than the filesystem.
 	Dir string
@@ -280,8 +282,12 @@ type frontmatter struct {
 	// AllowedTools 是上游 agentskills 生态的字段（形如 `Bash(playwright-cli:*)`）。
 	// 本 SDK 不做工具级 enforcer，但会把它渲染成一条显式约束注入 skill 正文，
 	// 让模型知道该 skill 期望的调用方式 —— 否则这个字段会被静默丢弃。
-	AllowedTools stringOrList `yaml:"allowed-tools"`
+	AllowedTools   stringOrList `yaml:"allowed-tools"`
 	AllowedToolsUS stringOrList `yaml:"allowed_tools"`
+	// Triggers 是宿主侧「意图关键词点名」的声明式触发词（frontmatter `triggers:`）：
+	// 宿主把意图文本与本列表做 contains 匹配，命中即在 agent 启动提示里点名装载
+	// 本 skill——新 skill 声明触发词即获得代码级注入保障，无需宿主改代码。
+	Triggers stringOrList `yaml:"triggers"`
 }
 
 // parse extracts YAML frontmatter and body from a SKILL.md file using a real
@@ -314,6 +320,7 @@ func parse(s string) Skill {
 				if sk.AllowedTools == nil {
 					sk.AllowedTools = fm.AllowedToolsUS
 				}
+				sk.Triggers = fm.Triggers
 				// allowed-tools 的惯例是用空格分隔（`Bash(a:*) Bash(b:*)`），
 				// 而 stringOrList 走的是逗号分隔。这里再按空白拆一次，
 				// 逗号写法（`Bash(a), Bash(b)`）仍然兼容。
