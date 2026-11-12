@@ -9,7 +9,15 @@ import (
 	"time"
 )
 
-const defaultMaxOutput = 30000
+const defaultMaxOutput = 16000
+
+// spillHeadCap bounds how much of an oversized output stays IN CONTEXT once it
+// is spilled to disk. The old behavior kept the full limit (30000 chars) plus a
+// pointer — the context paid full price anyway. Keeping a short head (enough to
+// judge status/shape) plus the pointer cuts a spilled result's context cost by
+// ~85% (Anthropic cookbook: tool-result cleanup measured −67% on real traces);
+// the full text stays on disk for grep/sed/Read on demand.
+const spillHeadCap = 4000
 
 func maxOut(tc *ToolContext) int {
 	if tc != nil && tc.MaxOutputChars > 0 {
@@ -21,13 +29,13 @@ func maxOut(tc *ToolContext) int {
 var spillSeq atomic.Int64
 
 // Capture bounds a tool's textual output for the model. When the output exceeds
-// the limit (ToolContext.MaxOutputChars, default 30000) and the host configured
-// an OutputDir, the FULL output is written to a file there and a tight head + a
-// pointer to that file is returned — so the model can read slices on demand
-// (grep/sed) instead of losing the overflow. Without an OutputDir it falls back
-// to a head+tail truncation (the overflow is discarded). Tools that produce
-// potentially large output should return Capture(tc, output) rather than the raw
-// string.
+// the limit (ToolContext.MaxOutputChars, default 16000) and the host configured
+// an OutputDir, the FULL output is written to a file there and a SHORT head
+// (spillHeadCap) plus a pointer to that file is returned — the model reads
+// slices on demand (grep/sed/Read) instead of paying the whole overflow in
+// context. Without an OutputDir it falls back to a head+tail truncation (the
+// overflow is discarded). Tools that produce potentially large output should
+// return Capture(tc, output) rather than the raw string.
 func Capture(tc *ToolContext, s string) string {
 	max := maxOut(tc)
 	if len(s) <= max {
@@ -42,9 +50,13 @@ func Capture(tc *ToolContext, s string) string {
 				}
 			}
 			lines := strings.Count(s, "\n") + 1
-			return s[:max] + fmt.Sprintf(
-				"\n\n... <persisted-output>[Output too large: full %d bytes / %d lines.Full output saved to  %s </persisted-output>",
-				len(s), lines, ref)
+			head := spillHeadCap
+			if head > len(s) {
+				head = len(s)
+			}
+			return s[:head] + fmt.Sprintf(
+				"\n\n... <persisted-output>[Output too large: full %d bytes / %d lines (head above truncated to %d). Full output saved to %s — read slices on demand with grep/sed/Read instead of re-running the tool.] </persisted-output>",
+				len(s), lines, head, ref)
 		}
 	}
 	return truncate(s, max)

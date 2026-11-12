@@ -153,9 +153,13 @@ type Options struct {
 	// Settlement, when set with a Prompt, runs a bounded wrap-up phase when a budget
 	// (MaxTurns/MaxDuration) is hit — injecting the prompt and hiding DisabledTools —
 	// so a budget-terminated run checkpoints its findings. See harness.Settlement.
-	Settlement     *harness.Settlement
-	MaxTokens      int
-	Temperature    *float64
+	Settlement *harness.Settlement
+	// RefusalGuard enables the safety-refusal probe: refusal-shaped tool-free
+	// replies are nudged back on task; consecutive refusals end the run with
+	// harness.ReasonRefused. See harness.RefusalGuardConfig.
+	RefusalGuard *harness.RefusalGuardConfig
+	MaxTokens    int
+	Temperature  *float64
 	MaxConcurrency int
 	WorkingDir     string
 
@@ -498,6 +502,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		MaxTurns:           s.opts.MaxTurns,
 		MaxDuration:        s.opts.MaxDuration,
 		Settlement:         s.opts.Settlement,
+		RefusalGuard:       s.opts.RefusalGuard,
 		MaxConcurrency:     s.opts.MaxConcurrency,
 		WorkingDir:         s.opts.WorkingDir,
 		Todos:              s.opts.Todos,
