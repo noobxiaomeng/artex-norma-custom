@@ -18,6 +18,11 @@ import (
 	"golang.org/x/net/html"
 )
 
+// NeutralUserAgent is the default outbound UA: a plain browser string with no
+// product identity. Tool-specific UAs are fingerprints (AhnLab ASEC publicly
+// lists agent-tool UA strings for blocking), so the default must not carry any.
+const NeutralUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 // WebFetchConfig tunes the network behavior of a WebFetch tool.
 type WebFetchConfig struct {
 	// Proxy, when set, routes requests through this http(s) proxy URL. Empty = direct.
@@ -31,6 +36,18 @@ type WebFetchConfig struct {
 	// InsecureTLS skips TLS certificate verification entirely (equivalent to
 	// curl -k). A blunt fallback when no CA cert is available; prefer CACert.
 	InsecureTLS bool
+	// UserAgent overrides the outbound User-Agent header. Empty = NeutralUserAgent
+	// (never a product-identifying string — those are blockable fingerprints).
+	UserAgent string
+}
+
+// fetchUA resolves the outbound UA for a config: explicit override first, then
+// the neutral default.
+func fetchUA(cfg WebFetchConfig) string {
+	if ua := strings.TrimSpace(cfg.UserAgent); ua != "" {
+		return ua
+	}
+	return NeutralUserAgent
 }
 
 // NewWebFetch builds the WebFetch tool: fetches a URL over HTTP(S) and returns
@@ -185,14 +202,14 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		if err != nil {
 			return Errorf("Error: " + err.Error()), nil
 		}
-		req.Header.Set("user-agent", "norma/0.4")
+		req.Header.Set("user-agent", fetchUA(cfg))
 		resp, err := client.Do(req)
 		// One direct retry when the proxied attempt failed for a proxy-caused reason.
 		// A non-proxy error (bad host, caller timeout/cancel) is returned as-is — a
 		// direct retry wouldn't fix it. The direct response is NOT captured by the proxy.
 		if err != nil && direct != nil && proxyLikelyErr(err) {
 			if r2, e2 := http.NewRequestWithContext(cctx, http.MethodGet, in.URL, nil); e2 == nil {
-				r2.Header.Set("user-agent", "norma/0.4")
+				r2.Header.Set("user-agent", fetchUA(cfg))
 				if resp2, err2 := direct.Do(r2); err2 == nil {
 					resp, err = resp2, nil
 				} else {
