@@ -275,6 +275,9 @@ func (m *Manager) closeAllSessions() {
 	m.sessions = map[string]*ptySession{}
 	m.sessMu.Unlock()
 	for _, s := range ss {
+		if s.cmd != nil && s.cmd.Process != nil {
+			m.markRootEnded(s.cmd.Process.Pid)
+		}
 		s.kill()
 	}
 }
@@ -307,6 +310,9 @@ func (m *Manager) openSession(command, workDir string, env []string, rows, cols 
 	ptmx, err := startPTY(cmd, rows, cols)
 	if err != nil {
 		return nil, err
+	}
+	if cmd.Process != nil {
+		m.trackRoot(cmd.Process.Pid) // PTY shells join the Cleanup sweep too
 	}
 	m.sessMu.Lock()
 	m.sessSeq++

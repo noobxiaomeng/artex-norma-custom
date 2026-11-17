@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -50,7 +51,16 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 			}
 			data, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			return nil, fmt.Errorf("%s: status %d: %s", errPrefix, resp.StatusCode, strings.TrimSpace(string(data)))
+			// Surface the Retry-After hint (if any) in the error text so the
+			// caller's circuit breaker can honor the server's preferred backoff.
+			// Format: "<prefix>: status <code>: retry-after=<N>: <body>".
+			hint := ""
+			if ra := resp.Header.Get("Retry-After"); ra != "" {
+				if secs, convErr := strconv.Atoi(strings.TrimSpace(ra)); convErr == nil && secs > 0 {
+					hint = fmt.Sprintf("retry-after=%d: ", secs)
+				}
+			}
+			return nil, fmt.Errorf("%s: status %d: %s%s", errPrefix, resp.StatusCode, hint, strings.TrimSpace(string(data)))
 		}
 		if resp != nil {
 			resp.Body.Close()

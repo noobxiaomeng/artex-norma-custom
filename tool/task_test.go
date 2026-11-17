@@ -3,8 +3,12 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -254,5 +258,60 @@ func TestCleanupRemovesDir(t *testing.T) {
 	info, _ := m.Get(task.ID)
 	if info.Status == TaskRunning {
 		t.Fatalf("task still running after cleanup")
+	}
+}
+
+// processAlive reports whether a Windows PID still exists (CSV quote match on
+// tasklist output).
+func processAlive(pid int) bool {
+	out, err := exec.Command("tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/FO", "CSV", "/NH").CombinedOutput()
+	if err != nil && !strings.Contains(string(out), "INFO:") {
+		// tasklist itself failed; report alive so callers fail loudly rather than
+		// silently treating the pid as reaped.
+		return true
+	}
+	return strings.Contains(string(out), fmt.Sprintf(`"%d"`, pid))
+}
+
+// Regression (pause residue): a shell that backgrounds a child and exits leaves
+// the child untracked — the Task is already terminal, so KillAll skips it. Cleanup
+// must still reap such orphaned descendants: ARTEX workers routinely start
+// servers ("python -m http.server & …") via one-shot Bash calls, and pausing the
+// task left those processes running on the host. Windows-only: the repro uses Git
+// Bash /proc/<pid>/winpid to learn the child's Windows PID.
+func TestCleanupKillsOrphanedDescendants(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-specific orphan repro")
+	}
+	m, err := NewManager("orphan-cleanup-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := m.Spawn(SpawnSpec{Command: `sleep 30 & P=$!; cat /proc/$P/winpid; exit 0`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := waitTerminal(t, m, task.ID)
+	if info.Status != TaskCompleted {
+		t.Fatalf("shell should complete cleanly: %+v", info)
+	}
+	out, err := m.Output(task.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil {
+		t.Fatalf("no child pid in output %q: %v", out, err)
+	}
+	if !processAlive(pid) {
+		t.Fatalf("child %d died before Cleanup — repro invalid", pid)
+	}
+	m.Cleanup()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && processAlive(pid) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if processAlive(pid) {
+		t.Fatalf("orphan pid %d survived Cleanup", pid)
 	}
 }

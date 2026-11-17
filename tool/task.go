@@ -156,6 +156,11 @@ type Manager struct {
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 
+	// roots records every process this Manager spawned (tasks + PTY shells) and
+	// outlives the task registry: a root that already exited may still have
+	// orphaned descendants, which Cleanup sweeps via the process snapshot.
+	roots map[int]*rootProc
+
 	// interactive PTY shell sessions (see shell_session.go). Separate map + mutex
 	// from the file-based tasks above: sessions are persistent, stdin-driven, and
 	// keep an in-memory ring buffer rather than streaming to a file.
@@ -165,6 +170,21 @@ type Manager struct {
 }
 
 func baseTaskDir() string { return filepath.Join(os.TempDir(), "norma") }
+
+// descWrapper is prepended to every bash command a Manager runs. Before the
+// wrapper exits (and every 5s while it lives) it dumps its own msys process
+// tree to $ARTEX_DESC_FILE; the Manager later terminates the dumped descendants
+// at Cleanup. This is the only reliable way to find `cmd &` children on Windows:
+// msys daemonizes them through a short-lived spawn helper, so neither the
+// Windows PPID chain nor job objects (universally denied on this host class)
+// can identify them post-mortem. Non-bash shells skip the wrapper (no dump).
+const descWrapper = `__artex_dump() { local t="$ARTEX_DESC_FILE.$RANDOM.tmp"; { date +%s%3N; echo $$; ps -lW; } >"$t" 2>/dev/null && mv -f "$t" "$ARTEX_DESC_FILE" 2>/dev/null || rm -f "$t" 2>/dev/null; }
+( while kill -0 $$ 2>/dev/null; do __artex_dump; sleep 5; done ) &
+trap __artex_dump EXIT
+eval "$ARTEX_CMD"
+rc=$?
+__artex_dump
+exit $rc`
 
 // NewManager creates the per-session task directory and garbage-collects stale
 // directories left by previous sessions.
@@ -181,6 +201,7 @@ func NewManager(sessionID string) (*Manager, error) {
 	return &Manager{
 		tasks:      map[string]*Task{},
 		sessions:   map[string]*ptySession{},
+		roots:      map[int]*rootProc{},
 		dir:        dir,
 		rootCtx:    ctx,
 		rootCancel: cancel,
@@ -227,10 +248,19 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	if kind == "" {
 		kind = KindBash
 	}
+	cmdStr := spec.Command
+	env := spec.Env
+	if shellUsesBash() {
+		// Route the command through the descendant-dump wrapper (see descWrapper).
+		env = append(append([]string{}, env...),
+			"ARTEX_DESC_FILE="+ShellPath(filepath.Join(m.dir, id+".desc")),
+			"ARTEX_CMD="+spec.Command)
+		cmdStr = descWrapper
+	}
 	shell, flags := shellCmd()
-	cmd := exec.CommandContext(m.rootCtx, shell, append(flags, spec.Command)...)
+	cmd := exec.CommandContext(m.rootCtx, shell, append(flags, cmdStr)...)
 	cmd.Dir = spec.WorkingDir
-	if env := withEnv(spec.Env); env != nil {
+	if env := withEnv(env); env != nil {
 		cmd.Env = env
 	}
 	cmd.Stdout = f
@@ -242,6 +272,7 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 		_ = os.Remove(outPath)
 		return nil, err
 	}
+	m.trackRoot(cmd.Process.Pid)
 
 	t := &Task{
 		ID:          id,
@@ -267,7 +298,14 @@ func (m *Manager) watch(t *Task, f *os.File) {
 	stop := make(chan struct{})
 	go m.watchSize(t, stop)
 
+	rootPid := 0
+	if t.cmd.Process != nil {
+		rootPid = t.cmd.Process.Pid
+	}
 	err := t.cmd.Wait()
+	if rootPid != 0 {
+		m.markRootEnded(rootPid)
+	}
 	close(stop)
 	_ = f.Close()
 
@@ -510,6 +548,37 @@ func (m *Manager) DrainNotifications() []Notification {
 	return out
 }
 
+// trackRoot registers a just-started root process for the Cleanup sweep.
+func (m *Manager) trackRoot(pid int) {
+	m.mu.Lock()
+	m.roots[pid] = newRootRecord(pid)
+	m.mu.Unlock()
+}
+
+// markRootEnded records when a root process exited (used by the sweep to reject
+// descendants of a PID-reusing impostor).
+func (m *Manager) markRootEnded(pid int) {
+	m.mu.Lock()
+	if r, ok := m.roots[pid]; ok {
+		r.ended = time.Now()
+	}
+	m.mu.Unlock()
+}
+
+// sweepRoots kills live descendants of every tracked root, including orphans of
+// roots that already exited — the pause residue KillAll cannot see.
+func (m *Manager) sweepRoots() {
+	m.mu.Lock()
+	roots := make([]*rootProc, 0, len(m.roots))
+	for _, r := range m.roots {
+		roots = append(roots, r)
+	}
+	m.mu.Unlock()
+	for _, r := range roots {
+		sweepRootDescendants(r)
+	}
+}
+
 // Cleanup kills all tasks, cancels the root context, and removes the session's
 // task directory. Safe to call on a nil Manager.
 func (m *Manager) Cleanup() {
@@ -518,10 +587,26 @@ func (m *Manager) Cleanup() {
 	}
 	m.KillAll()
 	m.closeAllSessions()
+	// Sweep what KillAll cannot see: descendants orphaned by a shell that already
+	// exited (terminal task status) — task pause residue on the ARTEX host.
+	m.sweepRoots()
+	m.killDescFileStrays()
 	if m.rootCancel != nil {
 		m.rootCancel()
 	}
-	_ = os.RemoveAll(filepath.Dir(m.dir)) // <base>/<sessionID>
+	removeSessionDir(filepath.Dir(m.dir)) // <base>/<sessionID>
+}
+
+// removeSessionDir retries briefly: processes the sweep just terminated can
+// still hold open handles in the session dir for a few milliseconds on Windows.
+func removeSessionDir(dir string) {
+	for i := 0; i < 20; i++ {
+		err := os.RemoveAll(dir)
+		if err == nil || os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // tailFile reads the last maxBytes of a file, prefixing a notice when earlier
