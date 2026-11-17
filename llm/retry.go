@@ -20,6 +20,16 @@ import (
 // Count comes from cfg.retries(), the wait between attempts from
 // cfg.retryDelay() (exponential by default, fixed when Config.RetryInterval is set).
 func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeaders func(*http.Request), errPrefix string) (*http.Response, error) {
+	// Direct doStream callers that skipped NewProvider (which normally fills
+	// HTTPClient) would dereference a nil client below; fall back to the default
+	// transport honoring the proxy config so the failure mode is an error, not a panic.
+	if cfg.HTTPClient == nil {
+		client, err := defaultHTTPClient(cfg.Proxy)
+		if err != nil {
+			return nil, err
+		}
+		cfg.HTTPClient = client
+	}
 	// Rate limit once per logical request (outside the retry loop, so retries do
 	// not consume additional tokens). Shared across all callers of this provider.
 	if err := cfg.limiter.Wait(ctx); err != nil {

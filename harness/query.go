@@ -596,6 +596,9 @@ func (l *loop) run() {
 		}
 
 		// Tools were executed during streaming; record their results.
+		// 有工具调用即视为在正常推进任务：清零 RefusalGuard 连计数，
+		// 否则相隔多个工具轮的两次"拒答"也会累加而被误判 refused。
+		l.refusals = 0
 		results := exec.results()
 		resultMsg := llm.Message{Role: llm.RoleUser, Content: results}
 		l.messages = append(l.messages, resultMsg)

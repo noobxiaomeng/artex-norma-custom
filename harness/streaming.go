@@ -110,6 +110,7 @@ func (e *streamExec) run(t *tracked) {
 			t.status = stCompleted
 			e.mu.Unlock()
 			e.ping()
+			e.processQueue() // 释放被 panic 工具占住的槽，否则其后排队的工具永不启动、drain 卡死
 		}
 	}()
 	res, extra := e.l.execOne(t.block, func(p tool.ProgressInfo) {

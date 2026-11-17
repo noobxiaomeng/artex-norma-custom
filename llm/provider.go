@@ -208,6 +208,13 @@ func NewProvider(cfg Config) (Provider, error) {
 	}
 }
 
+// defaultResponseHeaderTimeout bounds how long a request waits for response
+// headers (first byte) from the LLM endpoint. Streams may legitimately run for
+// a long time after that, so only the header wait is bounded — http.Client
+// Timeout must stay unset because it would clip long SSE streams; mid-stream
+// liveness is covered by the SSE idle watchdog instead.
+const defaultResponseHeaderTimeout = 90 * time.Second
+
 // defaultHTTPClient builds the built-in HTTP client. A non-empty proxy
 // ("http://", "https://" or "socks5://") routes every request through it;
 // an empty proxy falls back to the standard *_PROXY environment variables
@@ -215,6 +222,7 @@ func NewProvider(cfg Config) (Provider, error) {
 // http.DefaultTransport so it keeps the standard timeouts and connection pool.
 func defaultHTTPClient(proxy string) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = defaultResponseHeaderTimeout
 	if proxy == "" {
 		tr.Proxy = http.ProxyFromEnvironment
 		return &http.Client{Transport: tr}, nil

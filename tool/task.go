@@ -179,7 +179,7 @@ func baseTaskDir() string { return filepath.Join(os.TempDir(), "norma") }
 // Windows PPID chain nor job objects (universally denied on this host class)
 // can identify them post-mortem. Non-bash shells skip the wrapper (no dump).
 const descWrapper = `__artex_dump() { local t="$ARTEX_DESC_FILE.$RANDOM.tmp"; { date +%s%3N; echo $$; ps -lW; } >"$t" 2>/dev/null && mv -f "$t" "$ARTEX_DESC_FILE" 2>/dev/null || rm -f "$t" 2>/dev/null; }
-( while kill -0 $$ 2>/dev/null; do __artex_dump; sleep 5; done ) &
+( while kill -0 $$ 2>/dev/null; do __artex_dump; for __i in 1 2 3 4 5; do sleep 1; kill -0 $$ 2>/dev/null || break 2; done; done ) &
 trap __artex_dump EXIT
 eval "$ARTEX_CMD"
 rc=$?
@@ -433,7 +433,9 @@ func (m *Manager) RunForeground(ctx context.Context, spec SpawnSpec, timeout tim
 	defer timer.Stop()
 	select {
 	case <-t.done:
-		out, _ := m.Output(t.ID, 0)
+		// 读全量（输出文件已有 maxTaskOutputBytes 上限），交给调用方的 Capture 做
+		// head+溢写；旧实现只读尾部 defaultMaxOutput，头部在 Capture 之前就丢了。
+		out, _ := m.Output(t.ID, maxTaskOutputBytes)
 		return t, true, out, nil
 	case <-timer.C:
 		return t, false, "", nil
@@ -594,18 +596,52 @@ func (m *Manager) Cleanup() {
 	if m.rootCancel != nil {
 		m.rootCancel()
 	}
+	m.waitForTaskExits()
 	removeSessionDir(filepath.Dir(m.dir)) // <base>/<sessionID>
+}
+
+// waitForTaskExits blocks (bounded) until each task's watch goroutine has
+// reaped its process and released the output file handles — the precondition
+// for removing the session dir on Windows. terminate() returns as soon as the
+// kill is delivered, without waiting for t.done, so the removal above would
+// otherwise race handle release and lose (TestCleanupRemovesDir).
+func (m *Manager) waitForTaskExits() {
+	const totalBudget = 2500 * time.Millisecond
+	deadline := time.Now().Add(totalBudget)
+	m.mu.Lock()
+	ts := make([]*Task, 0, len(m.tasks))
+	for _, t := range m.tasks {
+		ts = append(ts, t)
+	}
+	m.mu.Unlock()
+	for _, t := range ts {
+		m.mu.Lock()
+		ch := t.done
+		m.mu.Unlock()
+		if ch == nil {
+			continue
+		}
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return
+		}
+		select {
+		case <-ch: // already-closed tasks (completed earlier) pass through
+		case <-time.After(remain):
+			return // budget spent; removeSessionDir's retries are the fallback
+		}
+	}
 }
 
 // removeSessionDir retries briefly: processes the sweep just terminated can
 // still hold open handles in the session dir for a few milliseconds on Windows.
 func removeSessionDir(dir string) {
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 40; i++ {
 		err := os.RemoveAll(dir)
 		if err == nil || os.IsNotExist(err) {
 			return
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(75 * time.Millisecond)
 	}
 }
 

@@ -146,7 +146,9 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 			return
 		}
 		defer resp.Body.Close()
-		scan := newSSEScanner(resp.Body)
+		rc := newIdleWatchdogReader(resp.Body, sseIdleTimeout)
+		defer rc.Close()
+		scan := newSSEScanner(rc)
 		for {
 			event, data, serr := scan.next()
 			if serr == io.EOF {
