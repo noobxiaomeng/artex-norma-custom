@@ -244,6 +244,7 @@ func TestTailFileOmitsEarlier(t *testing.T) {
 }
 
 func TestCleanupRemovesDir(t *testing.T) {
+	t.Setenv("NORMA_PROCSWEEP_MODE", "kill") // sweep defaults to log-only
 	m, err := NewManager("cleanup-test")
 	if err != nil {
 		t.Fatal(err)
@@ -283,6 +284,7 @@ func TestCleanupKillsOrphanedDescendants(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("windows-specific orphan repro")
 	}
+	t.Setenv("NORMA_PROCSWEEP_MODE", "kill") // sweep defaults to log-only
 	m, err := NewManager("orphan-cleanup-test")
 	if err != nil {
 		t.Fatal(err)

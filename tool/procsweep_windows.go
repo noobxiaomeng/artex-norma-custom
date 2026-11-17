@@ -3,6 +3,7 @@
 package tool
 
 import (
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -47,9 +48,9 @@ func newRootRecord(pid int) *rootProc {
 	return r
 }
 
-// listProcs snapshots all processes as pid → ppid.
-func listProcs() map[uint32]uint32 {
-	procs := map[uint32]uint32{}
+// listProcs snapshots all processes as pid → (ppid, image).
+func listProcs() map[uint32]procEntry {
+	procs := map[uint32]procEntry{}
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return procs
@@ -61,7 +62,7 @@ func listProcs() map[uint32]uint32 {
 		return procs
 	}
 	for {
-		procs[e.ProcessID] = e.ParentProcessID
+		procs[e.ProcessID] = procEntry{ppid: e.ParentProcessID, image: windows.UTF16ToString(e.ExeFile[:])}
 		if err := windows.Process32Next(snap, &e); err != nil {
 			return procs
 		}
@@ -83,6 +84,7 @@ func procCreationTime(pid uint32) (time.Time, bool) {
 }
 
 // terminatePid force-terminates a process, ignoring errors (best effort).
+// Callers must have already gated on sweepKillEnabled().
 func terminatePid(pid uint32) {
 	if h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid); err == nil {
 		_ = windows.TerminateProcess(h, 1)
@@ -90,43 +92,21 @@ func terminatePid(pid uint32) {
 	}
 }
 
-// sweepRootDescendants kills every live process under root. Two guards keep a
-// recycled root PID from dragging in unrelated processes:
-//   - a live root whose creation time no longer matches is an impostor: skip;
-//   - children of a dead root count as ours only when created before the root's
-//     recorded end (true orphans), not after (children of a PID-reusing impostor).
+// sweepRootDescendants reaps live processes under root. Candidate selection is
+// in selectSweepVictims (lineage proven by creation times, protected images
+// excluded). Every candidate is logged; termination only happens when
+// sweepKillEnabled() is true.
 func sweepRootDescendants(root *rootProc) {
 	procs := listProcs()
-	children := make(map[uint32][]uint32, len(procs))
-	for pid, ppid := range procs {
-		children[ppid] = append(children[ppid], pid)
-	}
-	if _, alive := procs[uint32(root.pid)]; alive {
-		if c, ok := procCreationTime(uint32(root.pid)); !ok || (!root.created.IsZero() && !c.Equal(root.created)) {
-			return // PID now belongs to a different process
+	victims := selectSweepVictims(
+		sweepRoot{pid: uint32(root.pid), created: root.created, ended: root.ended},
+		procs, procCreationTime, uint32(os.Getpid()))
+	kill := sweepKillEnabled()
+	for _, pid := range victims {
+		log.Printf("procsweep: root=%d candidate pid=%d image=%q kill=%v", root.pid, pid, procs[pid].image, kill)
+		if kill {
+			terminatePid(pid)
 		}
-	}
-	// Grace for clock skew between kernel creation times and Go wall time.
-	cutoff := root.ended.Add(2 * time.Second)
-	var kill []uint32
-	var walk func(pid uint32, isRoot bool)
-	walk = func(pid uint32, isRoot bool) {
-		for _, child := range children[pid] {
-			if child == uint32(pid) {
-				continue
-			}
-			if !isRoot && !root.ended.IsZero() {
-				if c, ok := procCreationTime(child); ok && c.After(cutoff) {
-					continue // born after the root exited: belongs to a reused PID
-				}
-			}
-			kill = append(kill, child)
-			walk(child, false)
-		}
-	}
-	walk(uint32(root.pid), true)
-	for _, pid := range kill {
-		terminatePid(pid)
 	}
 }
 
@@ -195,35 +175,35 @@ func killFromDescFile(path string) int {
 	return killed
 }
 
-// terminateVerified force-terminates pid after checking its image still matches
-// the name the dump recorded. Unverifiable processes (query failed but open
-// succeeded) are treated as matches: the false-negative cost is a leaked stray,
-// the false-positive cost is killing an unrelated reused PID.
+// terminateVerified terminates pid only after confirming its image still
+// matches the name the dump recorded and is not a protected system image.
+// Anything unverifiable is left alone. Termination only happens when
+// sweepKillEnabled(); otherwise the candidate is logged.
 func terminateVerified(pid uint32, psImage string) bool {
+	base := baseName(psImage)
+	if base == "" || isProtectedImage(base) {
+		return false
+	}
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, pid)
 	if err != nil {
 		return false // already gone
 	}
 	defer windows.CloseHandle(h)
-	if base := baseName(psImage); base != "" {
-		var buf [261]uint16
-		n := uint32(len(buf))
-		if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &n); err == nil {
-			if baseName(windows.UTF16ToString(buf[:n])) != base {
-				return false // PID reused by a different binary
-			}
-		}
+	var buf [1024]uint16
+	n := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &n); err != nil {
+		return false
+	}
+	actual := windows.UTF16ToString(buf[:n])
+	if baseName(actual) != base || isProtectedImage(actual) {
+		return false // PID reused by a different binary
+	}
+	kill := sweepKillEnabled()
+	log.Printf("procsweep: desc candidate pid=%d image=%q kill=%v", pid, actual, kill)
+	if !kill {
+		return false
 	}
 	return windows.TerminateProcess(h, 1) == nil
-}
-
-func baseName(p string) string {
-	p = strings.ReplaceAll(p, "\\", "/")
-	if i := strings.LastIndex(p, "/"); i >= 0 {
-		p = p[i+1:]
-	}
-	// msys ps strips ".exe"; Windows images keep it — compare extension-agnostic.
-	return strings.ToLower(strings.TrimSuffix(p, ".exe"))
 }
 
 // killDescFileStrays sweeps every wrapper dump in the session dir.
