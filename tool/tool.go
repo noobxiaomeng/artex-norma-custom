@@ -42,6 +42,12 @@ type ToolContext struct {
 	// unchanged. Used e.g. to route child-command HTTP through a proxy + trust a
 	// CA, without affecting the agent's own process.
 	Env []string
+	// BaseEnv, when non-nil, replaces the parent process environment as the starting
+	// point of Bash subprocesses (foreground, background and interactive); Env is
+	// layered on top of it. nil = start from the parent environment (unchanged
+	// behaviour). Used e.g. to hand child commands a minimal environment that carries
+	// none of the parent's secrets.
+	BaseEnv []string
 }
 
 func (tc *ToolContext) progress(msg string) {

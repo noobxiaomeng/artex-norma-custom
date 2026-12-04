@@ -70,6 +70,11 @@ type QueryInput struct {
 	// environments (foreground + background). Empty = inherit unchanged.
 	BashEnv []string
 
+	// BashBaseEnv, when non-nil, replaces the inherited environment of Bash
+	// subprocesses (foreground, background and interactive); BashEnv is layered on
+	// top of it. Empty = start from the process environment (unchanged behaviour).
+	BashBaseEnv []string
+
 	// Permission policy.
 	PermissionMode     permission.Mode
 	PermissionModeFunc func() permission.Mode

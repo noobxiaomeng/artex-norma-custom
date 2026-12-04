@@ -290,7 +290,9 @@ func (m *Manager) session(id string) (*ptySession, bool) {
 }
 
 // openSession starts an interactive program in a fresh PTY and begins its read loop.
-func (m *Manager) openSession(command, workDir string, env []string, rows, cols int, mode string, prompt *regexp.Regexp) (*ptySession, error) {
+// base replaces the inherited environment when non-nil (see ToolContext.BaseEnv); env is
+// layered on top of it.
+func (m *Manager) openSession(command, workDir string, base, env []string, rows, cols int, mode string, prompt *regexp.Regexp) (*ptySession, error) {
 	if !ptySupported() {
 		return nil, fmt.Errorf("交互式 shell(PTY) 在当前平台不支持")
 	}
@@ -301,10 +303,10 @@ func (m *Manager) openSession(command, workDir string, env []string, rows, cols 
 	if cols <= 0 {
 		cols = sessDefCols
 	}
-	shell, flags := shellCmd()
-	cmd := exec.CommandContext(m.rootCtx, shell, append(flags, command)...)
+	shell, argv := shellArgv(workDir, command)
+	cmd := exec.CommandContext(m.rootCtx, shell, argv...)
 	cmd.Dir = workDir
-	if e := withEnv(env); e != nil {
+	if e := childEnv(base, env); e != nil {
 		cmd.Env = e
 	}
 	ptmx, err := startPTY(cmd, rows, cols)

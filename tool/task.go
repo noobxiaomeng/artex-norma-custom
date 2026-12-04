@@ -131,17 +131,26 @@ type SpawnSpec struct {
 	// Env holds extra "KEY=VALUE" entries layered onto the process environment for
 	// this command (see ToolContext.Env). Empty = inherit unchanged.
 	Env []string
+	// BaseEnv replaces the inherited environment when non-nil (see ToolContext.BaseEnv).
+	BaseEnv []string
 }
 
-// withEnv returns the current process environment extended with extra
-// "KEY=VALUE" entries, or nil when extra is empty (child inherits unchanged).
-// os/exec dedups by key — case-insensitive on Windows, keeping the LAST
-// occurrence — so the appended entries override inherited ones on every OS.
-func withEnv(extra []string) []string {
-	if len(extra) == 0 {
+// childEnv returns the environment for a child process: base (or the parent environment
+// when base is nil) extended with extra entries, or nil when neither is set (child
+// inherits unchanged). An empty but non-nil base means "no environment at all" and never
+// falls back to the parent — a caller that whitelists down to nothing stays closed.
+// The inputs are not mutated; os/exec keeps the LAST occurrence of a key — case-insensitive
+// on Windows — so extra entries override base ones on every OS.
+func childEnv(base, extra []string) []string {
+	switch {
+	case base == nil && len(extra) == 0:
 		return nil
+	case base == nil:
+		return append(os.Environ(), extra...)
+	case len(extra) == 0:
+		return append(make([]string, 0, len(base)), base...)
 	}
-	return append(os.Environ(), extra...)
+	return append(append(make([]string, 0, len(base)+len(extra)), base...), extra...)
 }
 
 // Manager owns the background tasks of one Session.
@@ -257,10 +266,10 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 			"ARTEX_CMD="+spec.Command)
 		cmdStr = descWrapper
 	}
-	shell, flags := shellCmd()
-	cmd := exec.CommandContext(m.rootCtx, shell, append(flags, cmdStr)...)
+	shell, argv := shellArgv(spec.WorkingDir, cmdStr)
+	cmd := exec.CommandContext(m.rootCtx, shell, argv...)
 	cmd.Dir = spec.WorkingDir
-	if env := withEnv(env); env != nil {
+	if env := childEnv(spec.BaseEnv, env); env != nil {
 		cmd.Env = env
 	}
 	cmd.Stdout = f
@@ -710,6 +719,30 @@ func shellUsesBash() bool {
 	}
 	s := strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_SHELL")))
 	return s != "powershell" && s != "pwsh"
+}
+
+// ShellWrapHook lets the host rewrite how every command the model starts is launched. It receives the
+// working directory the command will run in, the platform shell and its flags, and returns the program
+// and leading flags to use instead; the command string is appended after them. nil = no rewriting.
+//
+// 本地补丁：三条派生路径（托管 / 同步的 Bash、PTY 会话）都经 shellArgv，宿主要有地方把模型发起的命令
+// 关进沙箱（ARTEX 在 Linux 上用 bubblewrap）就只改这一处。装钩子要在任何会话开始之前。
+type ShellWrapHook func(workDir, shell string, flags []string) (string, []string)
+
+var shellWrapHook ShellWrapHook
+
+// SetShellWrapHook installs the hook; pass nil to remove it.
+func SetShellWrapHook(fn ShellWrapHook) { shellWrapHook = fn }
+
+// shellArgv is how every model-started command is launched: the platform shell (shellCmd) with its
+// flags, then the command string — after the host's wrap hook has had its say. The returned slice is
+// always fresh, so callers may hold on to it.
+func shellArgv(workDir, command string) (string, []string) {
+	shell, flags := shellCmd()
+	if hook := shellWrapHook; hook != nil {
+		shell, flags = hook(workDir, shell, flags)
+	}
+	return shell, append(append(make([]string, 0, len(flags)+1), flags...), command)
 }
 
 // ShellPath converts an absolute filesystem path into a spelling the active

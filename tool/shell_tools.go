@@ -136,11 +136,11 @@ func NewShellOpen() CoreTool {
 			pr = re
 		}
 		workDir := ""
-		var env []string
+		var base, env []string
 		if tc != nil {
-			workDir, env = tc.WorkingDir, tc.Env
+			workDir, base, env = tc.WorkingDir, tc.BaseEnv, tc.Env
 		}
-		s, err := m.openSession(a.Command, workDir, env, a.Rows, a.Cols, mode, pr)
+		s, err := m.openSession(a.Command, workDir, base, env, a.Rows, a.Cols, mode, pr)
 		if err != nil {
 			return Errorf("开启会话失败: " + err.Error()), nil
 		}

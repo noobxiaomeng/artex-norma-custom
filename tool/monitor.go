@@ -43,11 +43,16 @@ func runMonitor(_ context.Context, input json.RawMessage, tc *ToolContext) (Resu
 	if tc == nil || tc.Tasks == nil {
 		return Errorf("Error: background tasks are not enabled"), nil
 	}
+	// Same environment contract as Bash: start from the caller's base environment
+	// (BaseEnv, nil = inherit) and layer the session env on top. Without these the
+	// monitor process would silently inherit the host's full environment.
 	t, err := tc.Tasks.Spawn(SpawnSpec{
 		Command:     in.Command,
 		Description: in.Description,
 		Kind:        KindMonitor,
 		WorkingDir:  tc.WorkingDir,
+		Env:         tc.Env,
+		BaseEnv:     tc.BaseEnv,
 	})
 	if err != nil {
 		return Errorf("Error: failed to start monitor: " + err.Error()), nil

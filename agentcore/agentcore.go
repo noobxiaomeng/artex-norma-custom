@@ -176,6 +176,13 @@ type Options struct {
 	// e.g. to route child-command HTTP through a proxy and trust its CA.
 	BashEnv []string
 
+	// BashBaseEnv, when non-nil, replaces the inherited environment of Bash
+	// subprocesses (foreground, background and interactive); BashEnv is layered on
+	// top of it. Empty = start from the process environment (unchanged behaviour).
+	// Used e.g. to hand child commands a minimal environment that carries none of
+	// the process's secrets. MCP servers and the agent's own process are unaffected.
+	BashBaseEnv []string
+
 	// Transcript, when non-nil, persists the conversation to an append-only
 	// JSONL log so the session can be resumed (see Session.Resume). Subagents
 	// write their own sidechain files under the same store.
@@ -510,6 +517,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		MaxToolOutputChars: s.opts.MaxToolOutputChars,
 		Tasks:              s.tasks,
 		BashEnv:            s.opts.BashEnv,
+		BashBaseEnv:        s.opts.BashBaseEnv,
 		PermissionMode:     s.opts.PermissionMode,
 		Allowed:            s.opts.AllowedTools,
 		Disallowed:         s.opts.DisallowedTools,
